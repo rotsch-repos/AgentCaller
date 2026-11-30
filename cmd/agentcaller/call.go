@@ -43,6 +43,8 @@ type callConfig struct {
 	bargeIn       bool
 	bargeAfter    time.Duration // how long the peer must have been talking before it counts as an interruption
 	endSilence    time.Duration
+	bargeLong     time.Duration // converse: speech over the agent that has lasted this long is no listener's sound (speech_long); 0: no such event
+	pauseAfter    time.Duration // converse: a breath this long inside the peer's speech is reported (speech_pause); 0: no such event
 	answerTimeout time.Duration
 	maxDuration   time.Duration
 	hangupOnEOF   bool
@@ -173,6 +175,32 @@ type speechGate struct {
 	// not enough to cut the agent off in the middle of a sentence.
 	holdFrames int
 	sustained  bool
+	// longFrames is the length past which speech is certainly more than a listener's
+	// "ja" or "mhm"; long is true on the one frame where it gets there. 0: not watched.
+	longFrames int
+	long       bool
+	// pauseFrames is a breath inside speech, shorter than the silence that ends it;
+	// pause is true on the one frame where a silence gets that long, and spoken is how
+	// long the speech had lasted by then. 0: not watched.
+	pauseFrames int
+	pause       bool
+	spoken      time.Duration
+}
+
+// frames60 is d in 60 ms frames, rounded up.
+func frames60(d time.Duration) int {
+	return int((d + 59*time.Millisecond) / (60 * time.Millisecond))
+}
+
+// watch sets the two optional marks; see longFrames and pauseFrames. A pause that is not
+// clearly shorter than the end of speech is not watched: it would only announce the end.
+func (g *speechGate) watch(long, pause time.Duration) {
+	if long > 0 {
+		g.longFrames = max(g.holdFrames+1, frames60(long))
+	}
+	if n := frames60(pause); pause > 0 && n+3 <= g.endFrames {
+		g.pauseFrames = max(2, n)
+	}
 }
 
 // defaultBargeAfter: on real calls the sounds that were not speech (line noise, the
@@ -205,7 +233,7 @@ func (g *speechGate) feed(frame []float32) (started, ended bool, at, length time
 	}
 	idx := g.frame
 	g.frame++
-	g.sustained = false
+	g.sustained, g.long, g.pause = false, false, false
 	switch {
 	case !g.speaking && voiced:
 		g.streak++
@@ -221,8 +249,12 @@ func (g *speechGate) feed(frame []float32) (started, ended bool, at, length time
 		g.quiet = 0
 		g.streak++
 		g.sustained = g.streak == g.holdFrames
+		g.long = g.longFrames > 0 && g.streak == g.longFrames
 	default:
 		g.quiet++
+		if g.pauseFrames > 0 && g.quiet == g.pauseFrames {
+			g.pause, g.spoken = true, time.Duration(idx-g.quiet+1-g.startFrame)*tick
+		}
 		if g.quiet >= g.endFrames {
 			g.speaking, g.streak = false, 0
 			end := idx - g.quiet + 1
@@ -371,6 +403,7 @@ func newDuplex(cfg callConfig, events *eventLog, out io.Writer) *duplex {
 		gate:   newSpeechGate(cfg.endSilence, cfg.bargeAfter),
 		ready:  make(chan struct{}),
 	}
+	d.gate.watch(cfg.bargeLong, cfg.pauseAfter)
 	if out != nil {
 		d.out = newPCMPipe(out)
 	}
@@ -435,6 +468,12 @@ func (d *duplex) take(frame []float32) {
 		d.events.emit("speech_start", map[string]any{"at": at.Seconds()})
 	case ended:
 		d.events.emit("speech_end", map[string]any{"at": at.Seconds(), "duration": length.Seconds()})
+	}
+	if d.gate.long {
+		d.events.emit("speech_long", nil)
+	}
+	if d.gate.pause {
+		d.events.emit("speech_pause", map[string]any{"spoken": d.gate.spoken.Seconds()})
 	}
 	if d.gate.sustained {
 		// Only now is it an interruption: see speechGate.holdFrames.

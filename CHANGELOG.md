@@ -7,6 +7,21 @@ All notable changes to AgentCaller (meowcaller before the fork), tracked per mod
 
 ## [Unreleased]
 
+### An agent that listens (2026-11-30)
+- **`converse -barge-in-listen DUR`.** Until now any speech of the peer's that lasted
+  `-barge-in-after` stopped the agent, whatever it was. With this switch the agent hears
+  what is said over it first: "ja", "mhm", "genau", "okay, verstehe" is a listener's sound,
+  the agent talks on, and the sound is no turn (`heard` with `backchannel` and `over`).
+  Anything else stops the agent and is answered; so does speech that has lasted DUR
+  (`speech_long`), without waiting for its end. `-barge-in-after` is not used then.
+- **`converse -backchannel "Mhm.|Ja."`** (and `backchannels` per voice in `-voices`). The
+  sounds are spoken once when the call is set up (`backchannels_ready`). When the peer has
+  been talking for `-backchannel-after` (3 s) and takes a breath of 300 ms (`speech_pause`),
+  the agent says one, quieter than an answer, at most every six seconds (`backchannel`).
+- Validation: unit tests on the simulated line, and one simulated call with real speech
+  recognition, model and voice. **Not heard on a real call yet**: whether the sound's
+  echo on the line delays the end of the peer's turn is not known.
+
 ### An agent that is busy declines the call (2026-11-28)
 - **`call -answer` and `converse -answer`: `-answer-check CMD`.** While a call from the
   expected caller rings, CMD decides: exit status 75 declines the call and the program

@@ -24,6 +24,8 @@ type callVoice struct {
 	TTSCmd    string `json:"tts_cmd"`    // as -tts-cmd
 	TTSRate   int    `json:"tts_rate"`   // as -tts-rate
 	ToolsWait string `json:"tools_wait"` // as -tools-wait; empty: the flag's value
+	// Backchannels are this voice's listener's sounds, as -backchannel; empty: the flag's.
+	Backchannels []string `json:"backchannels"`
 	// GuestPersona is who this voice is for somebody it does not trust (see -speakers).
 	GuestPersona string `json:"guest_persona"`
 

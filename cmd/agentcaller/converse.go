@@ -40,10 +40,13 @@ type converseConfig struct {
 	sttLanguage string
 	ttsCmd      string
 	noBargeIn   bool
-	hangup      string // when the agent ends the call: goodbye, asked, never
-	simulate    string // WAV file played as the peer instead of a real call
-	record      string // with simulate: WAV of what the agent said
-	recordHeard string // WAV of what the agent heard, as its timeline has it
+	bargeListen time.Duration // hear what the peer says over the agent before stopping for it; 0: stop after -barge-in-after
+	hums        []string      // what the agent says while it listens ("Mhm."); empty: nothing
+	humAfter    time.Duration // how long the peer must have been talking before the first of them
+	hangup      string        // when the agent ends the call: goodbye, asked, never
+	simulate    string        // WAV file played as the peer instead of a real call
+	record      string        // with simulate: WAV of what the agent said
+	recordHeard string        // WAV of what the agent heard, as its timeline has it
 	toolsPath   string
 	tools       []callTool
 	toolsWait   string // said while the first lookup of an answer runs
@@ -139,6 +142,10 @@ func parseConverseArgs(args []string, stderr io.Writer) (converseConfig, error) 
 	flags.IntVar(&cfg.call.inRate, "tts-rate", agentcaller.SampleRate, "sample rate of the speech command's output in Hz")
 	flags.StringVar(&cfg.hangup, "hangup", "goodbye", "when the agent ends the call after its answer: goodbye (the peer said goodbye), asked (only when the peer asks it to hang up), never")
 	flags.DurationVar(&cfg.call.bargeAfter, "barge-in-after", defaultBargeAfter, "how long the peer must have been speaking before the agent stops for it: a cough, a short \"ja\" or an echo of the agent's own voice is shorter")
+	flags.DurationVar(&cfg.bargeListen, "barge-in-listen", 0, "hear what the peer says over the agent before stopping for it: \"ja\", \"mhm\" or \"genau\" is a listener's sound and the agent talks on; anything else stops it, and so does speech that lasts this long (for example 1200ms). 0: stop after -barge-in-after, whatever is said")
+	var hums string
+	flags.StringVar(&hums, "backchannel", "", "what the agent says in a breath of the peer's while it listens, several separated by | (for example \"Mhm.|Ja.\"); a voice of -voices may have its own (\"backchannels\"). Empty: nothing")
+	flags.DurationVar(&cfg.humAfter, "backchannel-after", 3*time.Second, "how long the peer must have been talking before the agent says a -backchannel")
 	flags.BoolVar(&cfg.noBargeIn, "no-barge-in", false, "let the agent finish its answer even when the peer starts to talk")
 	flags.StringVar(&cfg.simulate, "simulate", "", "no call: play this WAV as the peer (it waits for the agent at each pause) and run the real chain")
 	flags.StringVar(&cfg.record, "record", "", "with -simulate: write what the agent said to this WAV")
@@ -173,6 +180,10 @@ func parseConverseArgs(args []string, stderr io.Writer) (converseConfig, error) 
 		return cfg, errors.New("-greeting-after-hello must be positive and needs -greeting")
 	case cfg.call.answerTimeout < 0 || cfg.call.maxDuration < 0 || cfg.call.endSilence <= 0:
 		return cfg, errors.New("durations must be non-negative (-end-silence positive)")
+	case cfg.bargeListen < 0 || cfg.humAfter < 0:
+		return cfg, errors.New("-barge-in-listen and -backchannel-after must not be negative")
+	case cfg.bargeListen > 0 && cfg.noBargeIn:
+		return cfg, errors.New("-barge-in-listen and -no-barge-in exclude each other")
 	case cfg.call.inRate < 4000 || cfg.call.inRate > 192000:
 		return cfg, errors.New("-tts-rate must be between 4000 and 192000")
 	case cfg.call.announce != "" && (cfg.call.answer || cfg.simulate != ""):
@@ -190,6 +201,11 @@ func parseConverseArgs(args []string, stderr io.Writer) (converseConfig, error) 
 		cfg.call.target = flags.Arg(0)
 	}
 	cfg.call.bargeIn = !cfg.noBargeIn
+	for _, h := range strings.Split(hums, "|") {
+		if h = strings.TrimSpace(h); h != "" {
+			cfg.hums = append(cfg.hums, h)
+		}
+	}
 	persona := defaultPersona
 	if cfg.personaPath != "" {
 		raw, err := os.ReadFile(cfg.personaPath)
@@ -420,6 +436,7 @@ type callEvent struct {
 	Event    string  `json:"event"`
 	At       float64 `json:"at"`
 	Duration float64 `json:"duration"`
+	Spoken   float64 `json:"spoken"`
 }
 
 // eventTap passes event lines on and hands the conversation a copy. It is written from
@@ -436,7 +453,7 @@ func (t *eventTap) Write(line []byte) (int, error) {
 	var e callEvent
 	if json.Unmarshal(line, &e) == nil {
 		switch e.Event {
-		case "ready", "speech_start", "speech_sustained", "speech_end":
+		case "ready", "speech_start", "speech_sustained", "speech_long", "speech_pause", "speech_end":
 			select {
 			case t.ch <- e:
 			default:
@@ -617,6 +634,11 @@ type conversation struct {
 	held       []*jobReport // outcomes that wait for a trusted speaker
 	eye        *eye         // the peer's camera; nil: the agent does not see
 	seen       int          // pictures that went to the model
+	over       bool         // the peer began to speak while the agent was talking (-barge-in-listen)
+	hums       [][][]byte   // per voice: its listener's sounds, spoken ahead
+	humNext    int
+	humLast    time.Time // when the agent last made one
+	humUntil   time.Time // until when what plays is one: it is no answer the peer could interrupt
 }
 
 func newConversation(cfg converseConfig, chain voiceChain, eventsOut io.Writer) *conversation {
@@ -643,7 +665,16 @@ func (c *conversation) run(ctx context.Context, call duplexCall) error {
 	c.mu.Lock()
 	c.life = ctx
 	c.mu.Unlock()
-	d := newDuplex(c.cfg.call, c.events, c.heard)
+	call0 := c.cfg.call
+	if c.cfg.bargeListen > 0 {
+		// The conversation decides what stops the agent, once it knows what was said.
+		call0.bargeIn, call0.bargeLong = false, c.cfg.bargeListen
+	}
+	if c.hasHums() {
+		call0.pauseAfter = humPause
+	}
+	d := newDuplex(call0, c.events, c.heard)
+	go c.prepareHums(ctx)
 	if c.cfg.greeting != "" && c.cfg.greetHello > 0 {
 		c.speakAhead(ctx) // while it rings
 	}
@@ -689,15 +720,27 @@ func (c *conversation) follow(ctx context.Context) {
 			case "speech_start":
 				// The agent does not start to talk into this, but it is not cut off
 				// either until the sound has lasted (speech_sustained).
+				over := c.cfg.bargeListen > 0 && c.talking()
 				c.mu.Lock()
-				c.peerTalks = true
+				c.peerTalks, c.over = true, over
 				c.mu.Unlock()
+			case "speech_long":
+				// Nobody says "mhm" for this long: the peer has taken the word.
+				c.mu.Lock()
+				over := c.over
+				c.over = false
+				c.mu.Unlock()
+				if over {
+					c.cutIn(ctx)
+				}
+			case "speech_pause":
+				c.hum(ctx, time.Duration(e.Spoken*float64(time.Second)))
 			case "speech_sustained":
 				c.mu.Lock()
 				stop := c.cancelTurn
 				c.mu.Unlock()
-				if c.cfg.noBargeIn {
-					continue
+				if c.cfg.noBargeIn || c.cfg.bargeListen > 0 {
+					continue // with -barge-in-listen the words decide, at speech_long or speech_end
 				}
 				if stop != nil {
 					stop()
@@ -712,12 +755,21 @@ func (c *conversation) follow(ctx context.Context) {
 			case "speech_end":
 				c.mu.Lock()
 				c.peerTalks = false
+				over := c.over
+				c.over = false
 				c.mu.Unlock()
-				queue(segment{
+				s := segment{
 					at:    time.Duration(e.At * float64(time.Second)),
 					dur:   time.Duration(e.Duration * float64(time.Second)),
 					ended: time.Now(),
-				})
+				}
+				if over && c.talking() {
+					// Said over the agent, and the agent is still talking after the
+					// pause that ends a turn: a listener's sound, or an objection.
+					go c.weigh(ctx, s, queue)
+					continue
+				}
+				queue(s)
 			}
 		}
 	}
@@ -1032,14 +1084,19 @@ func (c *conversation) remember(user string, looked []chatMessage, assistant str
 	}
 }
 
-func (c *conversation) answer(ctx context.Context, s segment) {
+// stretch returns the audio of one stretch of the peer's speech.
+func (c *conversation) stretch(ctx context.Context, s segment) []byte {
 	// The received audio reaches the log through a queue; give the tail a moment.
 	const before, after = 240 * time.Millisecond, 300 * time.Millisecond
 	want := s.at + s.dur + min(after, c.cfg.call.endSilence)
 	for deadline := time.Now().Add(500 * time.Millisecond); c.heard.end() < want && time.Now().Before(deadline) && ctx.Err() == nil; {
 		time.Sleep(5 * time.Millisecond)
 	}
-	pcm := c.heard.slice(s.at-before, want)
+	return c.heard.slice(s.at-before, want)
+}
+
+func (c *conversation) answer(ctx context.Context, s segment) {
+	pcm := c.stretch(ctx, s)
 	if len(pcm) == 0 {
 		return
 	}
