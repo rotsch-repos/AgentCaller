@@ -260,6 +260,11 @@ listens to the incoming audio only: on live calls the echo of the agent's own vo
 line noise opened it for 120 to 360 ms, which is why the first version, cutting at
 `speech_start`, stopped the agent in the middle of sentences. Still opt-in for `call`.
 
+With `-barge-in-listen 1200ms` the agent hears what is said over it before it stops: a
+"ja", "mhm" or "genau" is a listener's sound and the agent talks on; anything else stops
+it, and so does speech that lasts that long. With `-backchannel "Mhm.|Ja."` the agent makes
+such a sound itself, in a breath of a peer who has been talking for a while.
+
 **Input quality.** WAV, MP3 and the `-in` stream are converted to 16 kHz with a
 band-limited polyphase resampler (everything above 8.2 kHz is down by 86 dB or
 more; the straight-line interpolation it replaces folded those frequencies into
